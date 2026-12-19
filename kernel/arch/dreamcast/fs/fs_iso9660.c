@@ -331,6 +331,7 @@ static iso_dirent_t root_dirent;
 static void iso_reset_locked(void);
 static int init_percd(void) {
     int     i, blk;
+    int     status, disc_type;
     cd_toc_t   toc;
 
     dbglog(DBG_NOTICE, "fs_iso9660: disc change detected\n");
@@ -344,7 +345,12 @@ static int init_percd(void) {
         return -1;
     }
 
-    if((i = cdrom_read_toc(&toc, false)) != 0)
+    /* A GD-ROM's filesystem is in its high-density area; a CD's in its last
+       data track. */
+    if(cdrom_get_status(&status, &disc_type) < 0)
+        disc_type = CD_CDROM_XA;
+
+    if((i = cdrom_read_toc(&toc, disc_type == CD_GDROM)) != 0)
         return i;
 
     if(!(session_base = cdrom_locate_data_track(&toc)))
@@ -1091,7 +1097,7 @@ int iso_reset(void) {
    foreground, so instead we'll just set a "dead" flag and next
    time someone calls in it'll get reset. */
 static int iso_last_status;
-static int iso_vblank_hnd;
+static vblhnd_t *iso_vblank_hnd;
 static void iso_vblank(uint32_t evt, void *data) {
     int status, disc_type;
 

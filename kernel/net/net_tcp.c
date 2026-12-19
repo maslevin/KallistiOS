@@ -2268,7 +2268,7 @@ static void tcp_send_data(struct tcp_sock *sock, int resend) {
     if(!resend) {
         seq = sock->data.snd.nxt;
         unacked = sock->data.snd.nxt - sock->data.snd.una;
-        wnd -= unacked;
+        wnd = wnd > unacked ? wnd - unacked : 0;
         head = sock->data.sndbuf_head;
     }
     else {
@@ -2473,9 +2473,11 @@ static int listen_pkt(netif_t *src, const struct in6_addr *srca,
         }
     }
 
-    /* Next, see if we have space for this one in the queue... */
+    /* Next, see if we have space for this one in the queue. If not, drop the
+       SYN rather than reset the connection: the peer retransmits it, and by
+       then accept() has probably made room. */
     if(s->listen.count == s->listen.backlog)
-        return -1;
+        return 0;
 
     /* The rest of the processing is put off until the program does an accept().
        Save the connection in the list of incoming sockets. */
@@ -2674,6 +2676,22 @@ static uint32_t tcp_ooo_consume(struct tcp_sock *s) {
 
 /* This implements the processing described for the synchronized states, as
    described in pages 69-76 of the RFC. */
+/* Enter TIME-WAIT. Once close() has been called, the socket only has to
+   re-ACK the peer's FIN from here on, so its data buffers (most of its
+   memory) can go now rather than in 2 * MSL. */
+static void tcp_enter_time_wait(struct tcp_sock *s) {
+    s->state = TCP_STATE_TIME_WAIT;
+    s->data.timer = timer_ms_gettime64();
+
+    if(s->intflags & TCP_IFLAG_CANBEDEL) {
+        free(s->data.rcvbuf);
+        free(s->data.sndbuf);
+        s->data.rcvbuf = s->data.sndbuf = NULL;
+        s->data.rcvbuf_cur_sz = s->data.sndbuf_cur_sz = 0;
+        s->data.ooo_count = 0;
+    }
+}
+
 static int process_pkt(netif_t *src, const struct in6_addr *srca,
                        const struct in6_addr *dsta, const tcp_hdr_t *tcp,
                        struct tcp_sock *s, uint16_t flags, size_t size) {
@@ -2802,6 +2820,15 @@ static int process_pkt(netif_t *src, const struct in6_addr *srca,
             s->data.snd.wl1 = seq;
             s->data.snd.wl2 = ack;
         }
+
+        /* send() only sent what the window had room for. Send the rest now
+           that there is room, rather than when the retransmission timer next
+           fires. */
+        if((s->state == TCP_STATE_ESTABLISHED ||
+                s->state == TCP_STATE_CLOSE_WAIT) &&
+                s->data.snd.nxt - s->data.snd.una < s->data.sndbuf_cur_sz &&
+                s->data.snd.nxt - s->data.snd.una < s->data.snd.wnd)
+            tcp_send_data(s, 0);
     }
     else if(SEQ_GT(ack, s->data.snd.nxt)) {
         /* This ACKs something we haven't sent, so try to correct the other side
@@ -2825,8 +2852,7 @@ static int process_pkt(netif_t *src, const struct in6_addr *srca,
 
             /* If the FIN has been acked, go to TIME-WAIT */
             if(ack == s->data.snd.nxt) {
-                s->state = TCP_STATE_TIME_WAIT;
-                s->data.timer = timer_ms_gettime64();
+                tcp_enter_time_wait(s);
                 break;
             }
             else {
@@ -2968,8 +2994,7 @@ static int process_pkt(netif_t *src, const struct in6_addr *srca,
                 break;
 
             case TCP_STATE_FIN_WAIT_2:
-                s->state = TCP_STATE_TIME_WAIT;
-                s->data.timer = timer_ms_gettime64();
+                tcp_enter_time_wait(s);
                 break;
 
             case TCP_STATE_TIME_WAIT:
